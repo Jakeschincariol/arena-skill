@@ -267,10 +267,34 @@ def _has_output(path):
 
 # ---------------------------------------------------------------- the bracket
 
-def new_state(n, seed, data, run_dir, wave=DEFAULT_WAVE, has_baseline=False):
+def deal_models(ids, seed, models):
+    """One model per agent, as evenly as possible. No models means every agent gets None."""
+    if not models:
+        return {aid: None for aid in ids}
+    rng = random.Random("arena-models:%s" % seed)
+    order = list(models)
+    rng.shuffle(order)
+    dealt = [order[i % len(order)] for i in range(len(ids))]
+    rng.shuffle(dealt)
+    return dict(zip(ids, dealt))
+
+
+def judge_model(state, rnd, index, fighters):
+    """The model that judges a match: one that is not fighting in it, taking turns.
+    None when the run has no models."""
+    models = state.get("models")
+    if not models:
+        return None
+    fighting = {state["agents"][a].get("model") for a in fighters}
+    neutral = [m for m in models if m not in fighting]
+    return neutral[(rnd + index) % len(neutral)]
+
+
+def new_state(n, seed, data, run_dir, wave=DEFAULT_WAVE, has_baseline=False, models=None):
     run_dir = os.path.abspath(run_dir)
     ids = agent_ids(n)
     agents = {}
+    dealt_models = deal_models(ids, seed, models)
     for aid, (r, w, s) in zip(ids, deal(n, seed, data)):
         agents[aid] = {
             "card": {
@@ -278,6 +302,7 @@ def new_state(n, seed, data, run_dir, wave=DEFAULT_WAVE, has_baseline=False):
                 "workflow": dict(data["workflows"][w]),
                 "strategy": dict(data["strategies"][s]),
             },
+            "model": dealt_models[aid],
             "solution": spawn_out(run_dir, aid),
             "alive": True,
             "eliminated_in": None,
@@ -292,6 +317,7 @@ def new_state(n, seed, data, run_dir, wave=DEFAULT_WAVE, has_baseline=False):
         "cards_available": combo_count(data),
         "wave": wave,
         "dir": run_dir,
+        "models": list(models or []),
         "has_baseline": bool(has_baseline),
         "agents": agents,
         "rounds": [],
@@ -304,8 +330,8 @@ def new_state(n, seed, data, run_dir, wave=DEFAULT_WAVE, has_baseline=False):
 
 def pair_round(state, rnd, alive):
     """Seeded pairing. An odd pool gives one bye, to an agent with the fewest byes so far.
-    Where it can, it pairs agents with different reasoning modes, so every attack comes
-    from a genuinely different angle. The first-listed side is random, which is the
+    Where it can, it pairs agents with different models (if the run has models), then with
+    different reasoning modes, so every attack comes from a genuinely different angle. The first-listed side is random, which is the
     order the judge reads them in."""
     agents = state["agents"]
     rng = random.Random("arena-pair:%s:%d" % (state["seed"], rnd))
@@ -320,8 +346,11 @@ def pair_round(state, rnd, alive):
     matches = []
     while pool:
         a = pool.pop(0)
-        mode = agents[a]["card"]["reasoning"]["id"]
-        j = next((k for k, b in enumerate(pool) if agents[b]["card"]["reasoning"]["id"] != mode), 0)
+        mode, model = agents[a]["card"]["reasoning"]["id"], agents[a].get("model")
+        # min keeps the first of equals. With no models only the reasoning mode counts.
+        j = min(range(len(pool)), key=lambda k: (
+            model is not None and agents[pool[k]].get("model") == model,
+            agents[pool[k]]["card"]["reasoning"]["id"] == mode))
         b = pool.pop(j)
         if rng.random() < 0.5:
             a, b = b, a
@@ -603,17 +632,19 @@ def phase_jobs(state, phase):
     if phase == "spawn":
         for aid in sorted(state["agents"]):
             jobs.append({"id": aid + ".spawn", "kind": "competitor", "round": 0, "agent": aid,
+                         "model": state["agents"][aid].get("model"),
                          "outputs": [spawn_out(d, aid)]})
     elif phase == "final":
         fin = state.get("final")
         if state["champion"] and fin and not fin.get("result"):
-            jobs.append({"id": "final.judge", "kind": "final", "round": None, "outputs": [final_out(d)]})
+            jobs.append({"id": "final.judge", "kind": "final", "round": None,
+                         "model": judge_model(state, 0, 0, [state["champion"]]), "outputs": [final_out(d)]})
     else:
         rd = current_round(state)
         if rd is None:
             return []
         n = rd["n"]
-        for m in rd["matches"]:
+        for i, m in enumerate(rd["matches"]):
             if m["winner"]:
                 continue
             a, b = m["a"], m["b"]
@@ -621,15 +652,18 @@ def phase_jobs(state, phase):
                 for me, opp in ((a, b), (b, a)):
                     jobs.append({"id": "%s.%s.attack" % (m["id"], me), "kind": "attacker", "round": n,
                                  "agent": me, "opponent": opp, "match": m["id"],
+                                 "model": state["agents"][me].get("model"),
                                  "outputs": [attack_out(d, n, m["id"], me)]})
             elif phase == "defend":
                 for me, opp in ((a, b), (b, a)):
                     jobs.append({"id": "%s.%s.defend" % (m["id"], me), "kind": "defender", "round": n,
                                  "agent": me, "opponent": opp, "match": m["id"],
+                                 "model": state["agents"][me].get("model"),
                                  "outputs": [defense_out(d, n, m["id"], me), revised_out(d, n, m["id"], me)]})
             else:
                 jobs.append({"id": "%s.judge" % m["id"], "kind": "judge", "round": n,
                              "match": m["id"], "a": a, "b": b,
+                             "model": judge_model(state, n, i, (a, b)),
                              "outputs": [verdict_out(d, n, m["id"])]})
     for j in jobs:
         j["prompt"] = prompt_path(d, j["round"], j["id"])
@@ -864,8 +898,18 @@ def cmd_plan(args):
     return 0
 
 
+def _models_arg(args):
+    if args.models is None:
+        return []
+    models = [m.strip() for m in args.models.split(",") if m.strip()]
+    if len(set(models)) != len(models) or len(models) < 3:
+        raise ArenaError("--models needs at least 3 different models: two to fight and one to judge")
+    return models
+
+
 def cmd_init(args):
     n = _agents_arg(args)
+    models = _models_arg(args)
     if args.wave < 1:
         raise ArenaError("--wave must be at least 1")
     data = load_strategies()
@@ -901,7 +945,7 @@ def cmd_init(args):
     with open(RUBRIC_PATH, encoding="utf-8") as src, \
             open(os.path.join(d, "rubric.md"), "w", encoding="utf-8") as dst:
         dst.write(src.read())
-    state = new_state(n, seed, data, d, wave=args.wave, has_baseline=bool(baseline))
+    state = new_state(n, seed, data, d, wave=args.wave, has_baseline=bool(baseline), models=models)
     save_state(state)
     if default_dir:
         os.makedirs(ROOT, exist_ok=True)
@@ -914,6 +958,11 @@ def cmd_init(args):
     print("%d rounds (%s). %d sub-agent calls in %d waves of %d%s."
           % (t["rounds"], " -> ".join(str(s) for s in bracket_sizes(n)), t["calls"] + (1 if baseline else 0),
              t["waves"] + (1 if baseline else 0), args.wave, ", including the final check" if baseline else ""))
+    if models:
+        print("models: %s" % ", ".join("%s x%d" % (m, sum(1 for a in state["agents"].values() if a["model"] == m))
+                                       for m in models))
+        print("next: python3 \"%s\" --dir \"%s\" --runner \"<your command>\"" % (os.path.join(HERE, "run_models.py"), d))
+        return 0
     print("next: %s" % _cmd("next"))
     return 0
 
@@ -1106,7 +1155,7 @@ def winner_report(state):
                              "score": sc.get(champ), "opponent_score": sc.get(opp),
                              "reason": m.get("reason"), "survived": m.get("survived") or []})
                 survived.extend(m.get("survived") or [])
-    return {"champion": champ, "card": agent["card"], "card_line": _card_line(agent["card"]),
+    return {"champion": champ, "model": agent.get("model"), "card": agent["card"], "card_line": _card_line(agent["card"]),
             "solution": agent["solution"], "rounds": rounds_played(state), "agents": state["agents_n"],
             "matches_won": sum(1 for p in path if not p["bye"]), "path": path,
             "attacks_survived": survived, "final": (state.get("final") or {}).get("result")}
@@ -1124,6 +1173,8 @@ def cmd_winner(args):
         print(json.dumps(rep, indent=1))
         return 0
     print("CHAMPION  %s" % rep["champion"])
+    if rep["model"]:
+        print("model     %s" % rep["model"])
     print("card      %s" % rep["card_line"])
     print("solution  %s" % rep["solution"])
     print("rounds    %d played, %d agents in, 1 left, %d match(es) won"
@@ -1180,6 +1231,7 @@ def build_parser():
     s.add_argument("--task", help="the task as a string, instead of --task-file")
     s.add_argument("--baseline-file", help="the answer the user was not satisfied with")
     s.add_argument("--wave", type=int, default=DEFAULT_WAVE, help="parallel sub-agents per wave (default 10)")
+    s.add_argument("--models", help="comma-separated models to deal out, 3 or more. Run them with run_models.py")
     s.set_defaults(func=cmd_init)
 
     s = sub.add_parser("next", parents=[common], help="what to do now")

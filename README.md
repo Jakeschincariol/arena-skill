@@ -133,6 +133,28 @@ solutions, so the bill grows with the size of the task. Use `--quick` or `--agen
 everyday things and save the full 100 for the answer that matters. The skill prints these numbers
 before it starts, and `python3 skills/arena/bracket.py plan --agents N` prints them any time.
 
+## Mixed models
+
+By default every competitor is the Claude model you are running. You can also make different models
+fight, from any provider, with `run_models.py`:
+
+```bash
+python3 skills/arena/bracket.py init --agents 8 --task-file task.md --models model-a,model-b,model-c
+python3 skills/arena/run_models.py --runner "python3 examples/bedrock_runner.py"
+```
+
+- Models are dealt as evenly as the cards. Where it can, the bracket pairs different models.
+- **A model never judges a match it is fighting in.** That is why `--models` needs at least 3.
+- `--runner` is any command that reads a prompt on stdin and prints the reply on stdout. The model's
+  name is in the `ARENA_MODEL` environment variable. `examples/bedrock_runner.py` does it for Amazon
+  Bedrock (it needs boto3).
+- These competitors get text only: no tools, and no files except the ones in the run folder that
+  their brief points to. Use it for ideas, plans and writing, not for tasks that need to read your
+  code.
+- If a provider fails, the run stops instead of forfeiting the match. Run the same command to resume.
+
+This costs money at your provider: the number of calls is in the table above.
+
 ## The tool
 
 `bracket.py` is standard-library Python. It is the reason the orchestrator never loses track.
@@ -200,9 +222,11 @@ deterministic.
 ```
 skills/arena/SKILL.md          the orchestration steps and the exact brief every sub-agent gets
 skills/arena/bracket.py        the tournament state machine, standard library only
+skills/arena/run_models.py     plays an arena between different models, from any provider
 skills/arena/strategies.json   15 reasoning modes, 12 workflows, 12 strategies. Edit freely
 skills/arena/rubric.md         the five criteria every judge scores on
-tests/test_bracket.py          the tests
+examples/bedrock_runner.py     a runner for Amazon Bedrock
+tests/                         the tests
 ```
 
 ## Credit
